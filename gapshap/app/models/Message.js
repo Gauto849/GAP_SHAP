@@ -1,13 +1,31 @@
 const mongoose = require('mongoose');
 
-const messageSchema = new mongoose.Schema(
-  {
-    sender: { type: mongoose.Schema.Types.ObjectId, ref: 'User' },
-    content: { type: String, trim: true, required: true },
-    chat: { type: mongoose.Schema.Types.ObjectId, ref: 'Chat' },
+const MessageSchema = new mongoose.Schema({
+  sender: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: true
   },
-  { timestamps: true }
-);
+  // Used strictly for Direct Messaging channels (DMs)
+  recipient: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'User',
+    required: false
+  },
+  // Used strictly for Group Chat channels
+  groupId: {
+    type: mongoose.Schema.Types.ObjectId,
+    ref: 'Group',
+    required: false,
+    index: true // Speeds up historical retro-catchup queries
+  },
+  content: {
+    type: String,
+    required: true,
+    trim: true
+  }
+}, { 
+  timestamps: true 
+});
 
-const Message = mongoose.model('Message', messageSchema);
-module.exports = Message;
+module.exports = mongoose.models.Message || mongoose.model('Message', MessageSchema);

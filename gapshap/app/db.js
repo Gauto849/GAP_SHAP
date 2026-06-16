@@ -1,13 +1,15 @@
-import mongoose from "mongoose";
+// src/db.js Example Standard Skeleton
+const mongoose = require('mongoose');
 
-const connectDB = async () => {
+const connectDb = async () => {
   try {
-    await mongoose.connect(process.env.MONGO_DB_URL);
-    console.log('MongoDB Connected...');
-  } catch (err) {
-    console.error(err.message);
-    process.exit(1);
+    console.log(process.env.MONGO_DB_URL)
+    const conn = await mongoose.connect(`${process.env.MONGO_DB_URL}`);
+    console.log(`🟢 MongoDB Core Attached: ${conn.connection.host}`);
+  } catch (error) {
+    console.error(`🔴 MongoDB Connection Error: ${error.message}`);
+    process.exit(1); // Force server to kill itself if the DB link fails
   }
 };
 
-export default connectDB;
+module.exports = connectDb;
