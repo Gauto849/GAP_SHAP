@@ -13,8 +13,8 @@ const app = express();
 
 // Configuration Middleware setup
 app.use(cors({ origin: "http://localhost:3000" }));
-app.use(express.json());
-app.use(express.urlencoded({ extended: true }));
+app.use(express.json({limit : "10000mb"}));
+app.use(express.urlencoded({limit:"10000mb", extended: true }));
 
 // Establish Database Connectivity Stream
 connectDb();
@@ -26,7 +26,7 @@ const io = new Server(httpServer, {
   pingInterval: 25000 
 });
 
-// Dynamic Node Allocation Cache Map
+
 const onlineUsers = new Map();
 
 function broadcastOnlineUsers() {
@@ -76,7 +76,7 @@ app.post('/api/groups/:id/request-join', async (req, res) => {
       await group.save();
     }
 
-    // Ping the owner over WebSockets immediately if they are online
+    
     const ownerData = onlineUsers.get(group.createdBy.toLowerCase().trim());
     if (ownerData && Array.isArray(ownerData.socketIds)) {
       ownerData.socketIds.forEach(socketId => {
@@ -93,6 +93,8 @@ app.post('/api/groups/:id/request-join', async (req, res) => {
     return res.status(500).json({ error: error.message });
   }
 });
+
+
 
 // Authorize or Deny pending room membership processing channels
 app.post('/api/groups/:id/handle-request', async (req, res) => {
@@ -151,6 +153,35 @@ app.post('/api/groups/:id/handle-request', async (req, res) => {
   }
 });
 
+// Express Backend Route: GET /api/users/profile
+app.get('/api/users/profile', async (req, res) => {
+  const { email } = req.query;
+
+  if (!email) {
+    return res.status(400).json({ error: "Missing email query parameter" });
+  }
+
+  try {
+    // Find the user by their email string
+    const user = await User.findOne({ email: email.toLowerCase().trim() });
+
+    if (!user) {
+      return res.status(404).json({ error: "User profile not found" });
+    }
+
+    // Return the user data to the client
+    return res.status(200).json({
+      id: user._id,
+      username: user.username,
+      email: user.email,
+      pfp: user.pfp,
+      unreadDms: user.unreadDms || {} // Fallback to an empty object if undefined
+    });
+  } catch (error) {
+    console.error("Error fetching user profile from MongoDB:", error);
+    return res.status(500).json({ error: "Internal Server Error", message: error.message });
+  }
+});
 // Spawn a new distinct chat room document instance boundary
 app.post('/api/groups/new', async (req, res) => {
   const { chatName, email, type } = req.body; 
@@ -228,16 +259,136 @@ app.get('/api/group-history', async (req, res) => {
   }
 });
 
-// Update profile usernames securely without altering immutable _id fields
-app.post('/api/users/update-username', async (req, res) => {
-  const { email, username } = req.body;
-  if (!email || !username) return res.status(400).json({ error: "Identity fields missing parameters." });
+// Express Backend: POST /api/users/update-profile
+app.post('/api/users/update-profile', async (req, res) => {
+  const { email, bio, customPics } = req.body;
+
+  if (!email) {
+    return res.status(400).json({ error: "User email is required" });
+  }
+
   try {
     const updatedUser = await User.findOneAndUpdate(
       { email: email.toLowerCase().trim() },
-      { username: username.trim() },
-      { new: true, upsert: true } // Creates user row automatically if not yet tracked
+      { 
+        $set: { 
+          ...(bio !== undefined && { bio }), 
+          ...(customPics !== undefined && { customPics }) 
+        } 
+      },
+      { new: true }
     );
+
+    if (!updatedUser) return res.status(404).json({ error: "User not found" });
+
+    return res.status(200).json({ 
+      message: "Profile updated successfully!", 
+      bio: updatedUser.bio,
+      customPics: updatedUser.customPics
+    });
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Express Backend: POST /api/users/follow
+app.post('/api/users/follow', async (req, res) => {
+  const { myEmail, targetUserId } = req.body;
+
+  if (!myEmail || !targetUserId) {
+    return res.status(400).json({ error: "Missing required fields" });
+  }
+
+  try {
+    // Find my user account
+    const me = await User.findOne({ email: myEmail.toLowerCase().trim() });
+    if (!me) return res.status(404).json({ error: "Your user context was not found" });
+
+    const targetUser = await User.findById(targetUserId);
+    if (!targetUser) return res.status(404).json({ error: "Target user not found" });
+
+    // Prevent following yourself
+    if (me._id.toString() === targetUserId) {
+      return res.status(400).json({ error: "You cannot follow yourself" });
+    }
+
+    const isAlreadyFollowing = me.following.includes(targetUserId);
+
+    if (isAlreadyFollowing) {
+      // ❌ UNFOLLOW ACTION
+      await User.findByIdAndUpdate(me._id, { $pull: { following: targetUserId } });
+      await User.findByIdAndUpdate(targetUserId, { $pull: { followers: me._id } });
+      return res.status(200).json({ followed: false, message: "Unfollowed successfully" });
+    } else {
+      //  FOLLOW ACTION
+      await User.findByIdAndUpdate(me._id, { $addToSet: { following: targetUserId } });
+      await User.findByIdAndUpdate(targetUserId, { $addToSet: { followers: me._id } });
+      return res.status(200).json({ followed: true, message: "Followed successfully" });
+    }
+  } catch (error) {
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+// Express Backend Route: /api/users/update-unread
+app.post('/api/users/update-unread', async (req, res) => {
+  const { userEmail, senderEmail, count } = req.body;
+console.log('hey');
+  // Basic validation check
+  if (!userEmail || !senderEmail === undefined || count === undefined) {
+    return res.status(400).json({ error: "Missing required fields (userId, senderId, or count)" });
+  }
+
+  try {
+    // Directly update the key-value map within the user's document using $set
+
+    const sanitizedSenderKey = senderEmail.toLowerCase().trim().replace(/\./g, '_');
+    const email = userEmail.toLowerCase().trim();
+
+    const updatedUser = await User.findOneAndUpdate(
+      { email: email },
+      { 
+        // 2. Use the clean key here
+        $set: { [`unreadDms.${sanitizedSenderKey}`]: count } 
+      },
+      { new: true }
+    );
+
+    if (!updatedUser) {
+      return res.status(404).json({ error: "User account not found" });
+    }
+
+    return res.status(200).json({ 
+      message: "Unread count synchronized successfully", 
+      unreadDms: updatedUser.unreadDms 
+    });
+  } catch (error) {
+    console.error("Error updating unread count in MongoDB:", error);
+    return res.status(500).json({ error: error.message });
+  }
+});
+
+
+app.post('/api/users/update-username', async (req, res) => {
+  // 1. Destructure the custom 'pfp' field coming from your frontend body
+  const { email, username, pfp , bio } = req.body;
+  
+  if (!email || !username) {
+    return res.status(400).json({ error: "Identity fields missing parameters." });
+  }
+  
+  try {
+    
+    const updatedUser = await User.findOneAndUpdate(
+      { email: email.toLowerCase().trim() },
+      { 
+        username: username.trim(),
+        pfp: pfp ,// ◄ Saves the avatar URL string directly to your schema field
+        bio: bio || "Hey there! I am using Gapshap."
+      },
+      { new: true, upsert: true } 
+    );
+    
     return res.status(200).json({ message: "Success", user: updatedUser });
   } catch (error) {
     return res.status(500).json({ error: error.message });
@@ -332,7 +483,7 @@ io.on("connection", (socket) => {
   });
 
   socket.on("send_message", async (data) => {
-    const { senderEmail, type, targetEmail, groupId, content } = data;
+    const { senderEmail, type, targetEmail, groupId, content , pfp } = data;
     if (!senderEmail || !content || !type) return;
 
     try {
@@ -344,6 +495,7 @@ io.on("connection", (socket) => {
         senderName: senderUser.username,
         content: content.trim(),
         type: type,
+        pfp: pfp,
         createdAt: new Date()
       };
 
@@ -375,6 +527,7 @@ io.on("connection", (socket) => {
         }
       }
       else if (type === 'group' && groupId) {
+
         const newMessage = await Message.create({
           sender: senderUser._id,
           groupId: groupId,

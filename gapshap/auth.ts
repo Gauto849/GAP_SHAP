@@ -2,13 +2,11 @@
 import NextAuth from "next-auth"
 import GitHub from "next-auth/providers/github"
 import Google from "next-auth/providers/google"
-import mongoose from "mongoose"
 
 // 1. Import your Mongoose model and connection function 
-// Adjust these relative paths based on your Next.js directory structure
+// Using accurate relative paths to target your App directory setup
 import connectDb from './app/db'
 import User from './app/models/User'
-
 
 export const { handlers, signIn, signOut, auth } = NextAuth({
   providers: [
@@ -22,59 +20,80 @@ export const { handlers, signIn, signOut, auth } = NextAuth({
     }),
   ],
   callbacks: {
-    // 2. THE SIGN-IN INTERCEPTOR
-    async signIn({ user, account, profile }) {
-      if (!user.email || !user.name) {
-        return false; // Reject sign-in if email or name is missing
+    // 2. THE SIGN-IN INTERCEPTOR & ONBOARDING ROUTER
+    async signIn({ user }) {
+      if (!user.email) {
+        return false; // Reject sign-in if email is missing
       }
 
       try {
-        // Ensure MongoDB is connected
+        // Ensure MongoDB is connected via Mongoose
         await connectDb();
 
-        // Check if this Gmail/GitHub email already exists in our collection
-        const existingUser = await User.findOne({ email: user.email });
+        // Check if this email already exists in our collection
+        const existingUser = await User.findOne({ email: user.email.toLowerCase().trim() });
 
-        if (!existingUser) {
-          // If they are brand new, register them into the database!
-          await User.create({
-            email: user.email,
-            username: user.name,
-            image: user.image || "",
-            status: "Hey there! I am using Gapshap."
-          });
-          console.log(`🆕 Successfully synchronized new user to MongoDB: ${user.email}`);
+        if (existingUser) {
+          console.log(`🔑 Existing user logged in, routing directly to chat: ${user.email}`);
+          return true; // Proceed normally to default redirect page (e.g., /chat)
         } else {
-          console.log(`🔑 Existing user logged in, skipped DB creation: ${user.email}`);
+          console.log(`🚀 New OAuth user detected, redirecting to account creation page: ${user.email}`);
+          return `/create-ac?email=${encodeURIComponent(user.email)}`;
         }
-
-        return true; // Allow the sign-in process to finish completely
       } catch (error) {
-        console.error("❌ Error syncing user to MongoDB during sign-in:", error);
-        return false; // Abort login if database operation fails
+        console.error("❌ Error running database validation check during sign-in:", error);
+        return false; // Abort login if database operation fails entirely
       }
     },
 
-    // 3. Inject the real MongoDB _id into the JWT token
-    async jwt({ token, user }) {
+    // 3. Inject the real MongoDB details into the JWT token
+    async jwt({ token, user, trigger, session }) {
+      // FLOW A: Handle manual client-side profile updates (Registration Page)
+      if (trigger === "update" && session) {
+        if (session.username) token.username = session.username;
+        if (session.image) token.image = session.image; 
+        return token; // Return early to save state changes cleanly
+      }
+
+      // FLOW B: Initial Sign-In (Runs only once when user logs in)
       if (user) {
         try {
+          // Make sure mongoose is active
           await connectDb();
-          const dbUser = await User.findOne({ email: user.email });
+          
+          // Use your Mongoose User model directly instead of the native driver clientPromise!
+          const dbUser = await User.findOne({ email: user.email?.toLowerCase().trim() });
+
+          console.log("=== Found User Document in JWT Call ===", dbUser);
+
           if (dbUser) {
-            token.id = dbUser._id.toString(); // Map token.id to MongoDB ObjectId string
+            token.username = dbUser.username || "";
+            // Pull from your custom pfp field directly!
+            token.image = dbUser.pfp || dbUser.image || user.image || "";
+          } else {
+            token.username = "";
+            token.image = user.image || "";
           }
-        } catch (err) {
-          token.id = user.id; // Fallback to NextAuth default ID if DB check fails
+        } catch (error) {
+          console.error("Mongoose lookup error inside entertainment JWT callback:", error);
+          token.username = "";
+          token.image = user.image || "";
         }
       }
+
+      // FLOW C: Session Persistence (Runs on page refreshes / subsequent cycles)
+      token.username = token.username || "";
+      token.image = token.image || "";
+
       return token;
     },
 
-    // 4. Pass that MongoDB _id down to the client-side session context
-    session({ session, token }) {
-      if (session.user) {
-        (session.user as any).id = token.id;
+    // 4. Pass the token data down to the client-side session context cleanly
+    async session({ session, token }) {
+      // Map the updated token details into the active session object
+      if (token && session.user) {
+        session.user.username = token.username;
+        session.user.image = token.image; 
       }
       return session;
     },
