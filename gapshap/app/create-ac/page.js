@@ -17,8 +17,9 @@ export default function CreateAccountPage() {
   const [username, setUsername] = useState('');
   const [bio, setBio] = useState('');
   const [pfpUrl, setPfpUrl] = useState('https://api.dicebear.com/7.x/bottts/svg?seed=Gapshap');
-  const [isCustomPic, setIsCustomPic] = useState(false); // Tracks if the user loaded a custom file
+  const [isCustomPic, setIsCustomPic] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [uploadingImg, setUploadingImg] = useState(false);
   const [error, setError] = useState('');
   
   const [usernameStatus, setUsernameStatus] = useState(''); 
@@ -60,25 +61,40 @@ export default function CreateAccountPage() {
     return () => clearTimeout(delayDebounceFn);
   }, [username]);
 
-  // Handle custom picture conversion to base64
-  const handleFileChange = (e) => {
+  // Handle custom picture upload directly to backend to get short URL reference string
+  const handleFileChange = async (e) => {
     const file = e.target.files?.[0];
     if (!file) return;
 
     if (file.size > 2 * 1024 * 1024) {
-      setError('Image profile size must be less than 2MB.');
+      setError('Profile picture size must be less than 2MB.');
       return;
     }
 
-    const reader = new FileReader();
-    reader.onloadend = () => {
-      if (typeof reader.result === 'string') {
-        setPfpUrl(reader.result);
+    const formData = new FormData();
+    formData.append('pfp', file);
+
+    try {
+      setUploadingImg(true);
+      setError('');
+      
+      const res = await fetch(`${SOCKET_SERVER_URL}/api/users/upload-pfp`, {
+        method: "POST",
+        body: formData,
+      });
+
+      const data = await res.json();
+      if (res.ok) {
+        setPfpUrl(data.url); // Light-weight short URL link string e.g., http://localhost:5000/uploads/...
         setIsCustomPic(true);
-        setError('');
+      } else {
+        throw new Error(data.error || 'Failed to upload image.');
       }
-    };
-    reader.readAsDataURL(file);
+    } catch (err) {
+      setError(err.message);
+    } finally {
+      setUploadingImg(false);
+    }
   };
 
   const handleCreateAccount = async (e) => {
@@ -146,9 +162,10 @@ export default function CreateAccountPage() {
           justify-content: center;
           align-items: center;
           min-height: 100vh;
+          min-height: 100dvh;
           background: radial-gradient(circle at 50% 10%, #0c1e3d 0%, var(--bg-main) 70%);
           font-family: system-ui, -apple-system, sans-serif;
-          padding: 40px 20px;
+          padding: clamp(16px, 5vh, 40px) clamp(12px, 4vw, 20px);
           box-sizing: border-box;
         }
 
@@ -159,9 +176,12 @@ export default function CreateAccountPage() {
           border: 1px solid rgba(0, 119, 255, 0.25);
           box-shadow: 0 20px 50px rgba(2, 6, 12, 0.7), inset 0 1px 0 rgba(255,255,255,0.05);
           border-radius: 20px;
-          padding: 40px;
+          padding: clamp(20px, 6vw, 40px);
+          box-sizing: border-box;
+          min-width: 0;
+          overflow-wrap: anywhere;
           width: 100%;
-          max-w: 440px;
+          max-width: 440px;
         }
 
         .input-glow-field {
@@ -215,7 +235,6 @@ export default function CreateAccountPage() {
         .avatar-hover-trigger {
           position: relative;
           cursor: pointer;
-          group: hover;
         }
 
         .avatar-overlay-panel {
@@ -265,6 +284,11 @@ export default function CreateAccountPage() {
           margin-bottom: 24px;
           border: 1px solid rgba(239, 68, 68, 0.25);
         }
+
+        @media (pointer: coarse) {
+          .input-glow-field { font-size: 16px; }
+          .control-pill-btn { min-height: 40px; }
+        }
       `}} />
 
       <div className="paradise-container">
@@ -282,7 +306,7 @@ export default function CreateAccountPage() {
             </div>
           )}
 
-          {/* ✅ DUAL CUSTOM PIC UPLOADER + RANDOMIZER SYSTEM */}
+          {/* DUAL CUSTOM PIC UPLOADER + RANDOMIZER SYSTEM */}
           <div style={{ display: 'flex', flexDirection: 'column', alignItems: 'center', marginBottom: '32px', gap: '14px' }}>
             <input 
               type="file" 
@@ -292,7 +316,7 @@ export default function CreateAccountPage() {
               style={{ display: 'none' }} 
             />
             
-            <div className="avatar-hover-trigger" onClick={() => fileInputRef.current?.click()}>
+            <div className="avatar-hover-trigger" onClick={() => !uploadingImg && fileInputRef.current?.click()}>
               <img 
                 src={pfpUrl} 
                 alt="Avatar Preview" 
@@ -304,25 +328,28 @@ export default function CreateAccountPage() {
                   background: '#040a14', 
                   objectFit: 'cover',
                   padding: '4px',
-                  boxShadow: '0 0 20px rgba(0, 102, 255, 0.2)'
+                  boxShadow: '0 0 20px rgba(0, 102, 255, 0.2)',
+                  opacity: uploadingImg ? 0.5 : 1
                 }} 
               />
               <div className="avatar-overlay-panel">
-                📸 Upload
+                {uploadingImg ? "Uploading..." : "📸 Upload"}
               </div>
             </div>
 
-            <div style={{ display: 'flex', gap: '10px' }}>
+            <div style={{ display: 'flex', flexWrap: 'wrap', justifyContent: 'center', gap: '10px' }}>
               <button 
                 type="button" 
+                disabled={uploadingImg}
                 className="control-pill-btn"
                 onClick={() => fileInputRef.current?.click()}
               >
-                💾 Upload Custom Pic
+                {uploadingImg ? 'Uploading...' : '💾 Upload Custom Pic'}
               </button>
               
               <button 
                 type="button" 
+                disabled={uploadingImg}
                 className="control-pill-btn"
                 onClick={() => {
                   const freshSeed = Math.random().toString(36).substring(7);
@@ -359,11 +386,11 @@ export default function CreateAccountPage() {
 
           {/* BIO CONFIGURATION */}
           <div style={{ marginBottom: '32px' }}>
-            <div style={{ display: 'flex', justifyContent: 'between', alignItems: 'center', marginBottom: '8px' }}>
+            <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '8px' }}>
               <label style={{ color: 'var(--text-primary)', fontSize: '14px', fontWeight: '500' }}>
                 Write a short bio <span style={{ color: 'var(--text-muted)', fontSize: '12px' }}>(Optional)</span>
               </label>
-              <span style={{ color: bio.length >= 160 ? '#fca5a5' : 'var(--text-muted)', fontSize: '12px', marginLeft: 'auto' }}>
+              <span style={{ color: bio.length >= 160 ? '#fca5a5' : 'var(--text-muted)', fontSize: '12px' }}>
                 {bio.length}/160
               </span>
             </div>
@@ -378,7 +405,7 @@ export default function CreateAccountPage() {
 
           <button 
             type="submit" 
-            disabled={loading || isButtonDisabled} 
+            disabled={loading || uploadingImg || isButtonDisabled} 
             className="btn-primary-glow"
           >
             {loading ? 'Creating Gapshap Account...' : 'Finish Onboarding'}

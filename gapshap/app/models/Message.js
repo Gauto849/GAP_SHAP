@@ -23,7 +23,20 @@ const MessageSchema = new mongoose.Schema({
     type: String,
     required: true,
     trim: true
-  }
+  } ,
+
+  messageType: { 
+    type: String, 
+    enum: ['text', 'image', 'video', 'file'], 
+    default: 'text' 
+  }  ,
+
+  fileDetails: {
+    name: { type: String },
+    caption : {type : String},
+    size: { type: Number } // stored in bytes
+  },
+
 }, { 
   timestamps: true 
 });

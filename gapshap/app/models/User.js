@@ -14,7 +14,14 @@ const UserSchema = new mongoose.Schema({
 
   // ✅ 3. Follow System (Storing arrays of User ObjectIds)
   followers: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
-  following: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }]
+  following: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+  // In app/models/User.js, add inside the schema:
+friends: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }],
+friendRequests: [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }], // incoming
+sentRequests:   [{ type: mongoose.Schema.Types.ObjectId, ref: 'User' }], // outgoing
+
+// After lastReadMessages in User.js
+lastReadMessages: { type: Map, of: String, default: {} },
 }, { timestamps: true });
 
 

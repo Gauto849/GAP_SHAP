@@ -10,7 +10,34 @@ const User = require('../models/User');
 const Group = require('../models/Group');
 
 const app = express();
+const multer = require('multer');
+const path = require('path');
+const fs = require('fs');
 
+// Ensure the local uploads directory exists
+const uploadDir = path.join(__dirname, 'uploads');
+if (!fs.existsSync(uploadDir)){
+    fs.mkdirSync(uploadDir);
+}
+
+// Serve the uploaded image files statically
+app.use('/uploads', express.static(uploadDir));
+
+// Multer storage processing configuration
+const storage = multer.diskStorage({
+  destination: (req, file, cb) => {
+    cb(null, uploadDir);
+  },
+  filename: (req, file, cb) => {
+    const uniqueSuffix = Date.now() + '-' + Math.round(Math.random() * 1E9);
+    cb(null, file.fieldname + '-' + uniqueSuffix + path.extname(file.originalname));
+  }
+});
+
+const upload = multer({ 
+  storage: storage,
+  limits: { fileSize: 2 * 1024 * 1024 } // 2MB image max limit
+});
 // Configuration Middleware setup
 app.use(cors({ origin: "http://localhost:3000" }));
 app.use(express.json({limit : "10000mb"}));
@@ -56,6 +83,118 @@ app.get('/api/groups', async (req, res) => {
   }
 });
 
+
+// GET ALL REGISTERED USERS
+app.get('/api/Users', async (req, res) => {
+  try {
+    const { viewerEmail } = req.query;
+    let viewerFriendIds = [];
+
+    if (viewerEmail) {
+      const viewer = await User.findOne({ email: viewerEmail.toLowerCase().trim() });
+      if (viewer) viewerFriendIds = (viewer.friends || []).map(id => id.toString());
+    }
+
+    const users = await User.find({}).select('username email pfp');
+    const formatted = users.map(user => ({
+      _id: user._id,
+      username: user.username,
+      email: user.email,
+      pfp: user.pfp || '',
+      isOnline: onlineUsers.has(user.email.toLowerCase().trim()),
+      isFriend: viewerFriendIds.includes(user._id.toString()),
+    }));
+
+    return res.status(200).json(formatted);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+
+// Save last-read message for a chat
+
+
+app.post('/api/users/last-read', async (req, res) => {
+  const { userEmail, chatKey, messageId } = req.body;
+  if (!userEmail || !chatKey || !messageId) {
+    return res.status(400).json({ error: 'Missing fields' });
+  }
+  try {
+    await User.findOneAndUpdate(
+      { email: userEmail.toLowerCase().trim() },
+      { $set: { [`lastReadMessages.${chatKey}`]: messageId } }
+    );
+    return res.status(200).json({ ok: true });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+
+// POST: /api/users/upload-pfp
+app.post('/api/users/upload-pfp', upload.single('pfp'), (req, res) => {
+  if (!req.file) {
+    return res.status(400).json({ error: 'No file uploaded' });
+  }
+  // Creates lightweight reference string: http://localhost:5000/uploads/pfp-...
+  const fileUrl = `http://localhost:5000/uploads/${req.file.filename}`;
+  return res.status(200).json({ url: fileUrl });
+});
+
+// Express Backend: Toggle Follow/Unfollow Relationship
+// Expects: req.body.currentUserEmail (or grabbed via your auth middleware)
+// Express Backend: Fixed Toggle Follow/Unfollow Relationship
+app.post('/api/users/profile/:username/follow', async (req, res) => {
+  const targetUsername = req.params.username.trim();
+  const { currentUserEmail } = req.body; 
+
+  if (!currentUserEmail || !targetUsername) {
+    return res.status(400).json({ error: "Missing identity credentials for transaction" });
+  }
+
+  try {
+    // 1. Locate both participants in the database
+    const me = await User.findOne({ email: currentUserEmail.toLowerCase().trim() });
+    const targetUser = await User.findOne({ username: new RegExp(`^${targetUsername}$`, 'i') });
+
+    if (!me || !targetUser) {
+      return res.status(404).json({ error: "One or more nodes could not be discovered across network clusters" });
+    }
+
+    // 2. Prevent self-targeting relationships
+    // Safe comparison using the BSON ObjectId .equals() method
+    if (me._id.equals(targetUser._id)) {
+      return res.status(400).json({ error: "Self-referencing relationships are restricted on this node" });
+    }
+
+    // Ensure the array references exist on the loaded documents
+    if (!me.following) me.following = [];
+    if (!targetUser.followers) targetUser.followers = [];
+
+    // 3. Check relationship matrix using ObjectIds instead of strings
+    // We check if targetUser._id exists inside my 'following' array
+    const isAlreadyFollowing = me.following.some(id => id.toString() === targetUser._id.toString());
+
+    if (isAlreadyFollowing) {
+      // UNFOLLOW: Pull targetUser's _id from my following array; pull my _id from their followers array
+      await User.updateOne({ _id: me._id }, { $pull: { following: targetUser._id } });
+      await User.updateOne({ _id: targetUser._id }, { $pull: { followers: me._id } });
+      
+      return res.status(200).json({ isFollowing: false, message: "Successfully disconnected from node" });
+    } else {
+      // FOLLOW: Push targetUser's _id into my following array; push my _id into their followers array
+      await User.updateOne({ _id: me._id }, { $addToSet: { following: targetUser._id } });
+      await User.updateOne({ _id: targetUser._id }, { $addToSet: { followers: me._id } });
+      
+      return res.status(200).json({ isFollowing: true, message: "Successfully established link with node" });
+    }
+
+  } catch (error) {
+    console.error("Error managing relationship pipeline:", error);
+    return res.status(500).json({ error: "Internal Server Error", message: error.message });
+  }
+});
 // Submit an access request validation flag to a private room channel
 app.post('/api/groups/:id/request-join', async (req, res) => {
   const { id } = req.params;
@@ -95,6 +234,176 @@ app.post('/api/groups/:id/request-join', async (req, res) => {
 });
 
 
+// Send a friend request
+app.post('/api/users/send-friend-request', async (req, res) => {
+  const { senderEmail, targetUsername } = req.body;
+  if (!senderEmail || !targetUsername) return res.status(400).json({ error: 'Missing fields' });
+
+  try {
+    const sender = await User.findOne({ email: senderEmail.toLowerCase().trim() });
+    const target = await User.findOne({ username: new RegExp(`^${targetUsername}$`, 'i') });
+    if (!sender || !target) return res.status(404).json({ error: 'User not found' });
+    if (sender._id.equals(target._id)) return res.status(400).json({ error: 'Cannot add yourself' });
+
+    const alreadyFriends = sender.friends.some(id => id.equals(target._id));
+    if (alreadyFriends) return res.status(400).json({ error: 'Already friends' });
+
+    const alreadySent = sender.sentRequests.some(id => id.equals(target._id));
+    if (alreadySent) return res.status(400).json({ error: 'Request already sent' });
+
+    // Check if target already sent a request to sender — auto-accept
+    const theyAlreadySent = target.sentRequests.some(id => id.equals(sender._id));
+    if (theyAlreadySent) {
+      await User.updateOne({ _id: sender._id }, { $addToSet: { friends: target._id }, $pull: { friendRequests: target._id } });
+      await User.updateOne({ _id: target._id }, { $addToSet: { friends: sender._id }, $pull: { sentRequests: sender._id } });
+      return res.status(200).json({ status: 'friends', message: 'Auto-accepted — you are now friends' });
+    }
+
+    await User.updateOne({ _id: sender._id }, { $addToSet: { sentRequests: target._id } });
+    await User.updateOne({ _id: target._id }, { $addToSet: { friendRequests: sender._id } });
+
+    return res.status(200).json({ status: 'pending', message: 'Friend request sent' });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Accept or decline a friend request
+app.post('/api/users/handle-friend-request', async (req, res) => {
+  const { userEmail, senderEmail, action } = req.body;
+  if (!userEmail || !senderEmail || !action) return res.status(400).json({ error: 'Missing fields' });
+
+  try {
+    const user   = await User.findOne({ email: userEmail.toLowerCase().trim() });
+    const sender = await User.findOne({ email: senderEmail.toLowerCase().trim() });
+    if (!user || !sender) return res.status(404).json({ error: 'User not found' });
+
+    // Remove from both pending arrays regardless of action
+    await User.updateOne({ _id: user._id },   { $pull: { friendRequests: sender._id } });
+    await User.updateOne({ _id: sender._id }, { $pull: { sentRequests:   user._id   } });
+
+    if (action === 'accept') {
+      await User.updateOne({ _id: user._id },   { $addToSet: { friends: sender._id } });
+      await User.updateOne({ _id: sender._id }, { $addToSet: { friends: user._id   } });
+      return res.status(200).json({ status: 'accepted' });
+    }
+
+    return res.status(200).json({ status: 'declined' });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// Get all pending incoming friend requests for a user (with full profile data)
+app.get('/api/users/friend-requests/:email', async (req, res) => {
+  try {
+    const user = await User.findOne({ email: req.params.email.toLowerCase().trim() })
+      .populate('friendRequests', 'username email pfp');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    return res.status(200).json(user.friendRequests || []);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// GET /api/group-search?q=dev
+app.get('/api/group-search/:id', async (req, res) => {
+ try {
+    const groupId = req.params.id;
+
+    // 1. Find the group directly by its unique MongoDB ObjectId
+    const group = await Group.findById(groupId);
+
+    // 2. If the group doesn't exist, return a 404
+    if (!group) {
+      return res.status(404).json({ error: "Group not found." });
+    }
+
+    // 3. Return the full group object (which automatically includes the allowedUsers array)
+    return res.status(200).json(group);
+
+  } catch (error) {
+    console.error("Error fetching group by ID:", error);
+
+    // ⚡ Safely catch CastError if the frontend sends a malformed or corrupted ID string
+    if (error.name === 'CastError') {
+      return res.status(400).json({ error: "Invalid Group ID format structure." });
+    }
+
+    return res.status(500).json({ error: "Internal Server Error" });
+  }
+});
+
+// 🏠 Fetch persistent pending requests for a specific group
+app.get('/api/groups/:groupId/pending-requests', async (req, res) => {
+  try {
+    const { groupId } = req.params;
+
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found' });
+    }
+
+    // Standardize structure whether your schema uses plain strings or objects
+    const requests = (group.pendingRequests || []).map(item => {
+      if (typeof item === 'string') {
+        return { email: item, username: item.split('@')[0] };
+      }
+      return item; 
+    });
+
+
+    console.log(requests);
+    return res.status(200).json(requests);
+  } catch (error) {
+    console.error('Error fetching pending requests:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
+
+// ⚔️ Approve or Reject a user's private group join request
+app.post('/api/groups/:groupId/resolve-request', async (req, res) => {
+  try {
+    const { groupId } = req.params;
+    const { email, action } = req.body; // action: 'approve' or 'reject'
+
+    if (!email || !action) {
+      return res.status(400).json({ error: 'Missing required fields: email and action' });
+    }
+
+    const targetEmail = email.toLowerCase().trim();
+
+    const group = await Group.findById(groupId);
+    if (!group) {
+      return res.status(404).json({ error: 'Group not found' });
+    }
+
+    // Adapts automatically to pull correctly whether your DB array contains strings or objects
+    const isStringArray = group.pendingRequests.length > 0 && typeof group.pendingRequests[0] === 'string';
+    const pullCondition = isStringArray ? targetEmail : { email: targetEmail };
+
+    if (action === 'approve') {
+      await Group.findByIdAndUpdate(groupId, {
+        $addToSet: { members: targetEmail },
+        $pull: { pendingRequests: pullCondition }
+      });
+      return res.status(200).json({ message: 'Request approved successfully' });
+    } 
+    
+    if (action === 'reject') {
+      await Group.findByIdAndUpdate(groupId, {
+        $pull: { pendingRequests: pullCondition }
+      });
+      return res.status(200).json({ message: 'Request declined successfully' });
+    }
+
+    return res.status(400).json({ error: 'Invalid action configuration type' });
+
+  } catch (error) {
+    console.error('Error processing group resolution request:', error);
+    return res.status(500).json({ error: 'Internal server error' });
+  }
+});
 
 // Authorize or Deny pending room membership processing channels
 app.post('/api/groups/:id/handle-request', async (req, res) => {
@@ -154,35 +463,175 @@ app.post('/api/groups/:id/handle-request', async (req, res) => {
 });
 
 // Express Backend Route: GET /api/users/profile
-app.get('/api/users/profile', async (req, res) => {
-  const { email } = req.query;
+// Express Backend: Unified dynamic profile lookup handler
+app.get('/api/users/profile/:identifier', async (req, res) => {
+  const { identifier } = req.params;
+  const { viewerEmail } = req.query;
 
-  if (!email) {
-    return res.status(400).json({ error: "Missing email query parameter" });
+  if (!identifier) {
+    return res.status(400).json({ error: "Missing identity look-up parameter" });
   }
 
   try {
-    // Find the user by their email string
-    const user = await User.findOne({ email: email.toLowerCase().trim() });
+    const cleanIdentifier = identifier.toLowerCase().trim();
+
+    const user = await User.findOne({
+      $or: [
+        { email: cleanIdentifier },
+        { username: cleanIdentifier }
+      ]
+    });
 
     if (!user) {
       return res.status(404).json({ error: "User profile not found" });
     }
 
-    // Return the user data to the client
+    const isOnline = onlineUsers.has(user.email.toLowerCase().trim());
+
+    let isFollowing = false;
+    let friendStatus = 'none';
+
+    if (viewerEmail) {
+      const viewer = await User.findOne({ email: viewerEmail.toLowerCase().trim() });
+      if (viewer) {
+        // isFollowing
+        isFollowing = (user.followers || []).some(
+          id => id.toString() === viewer._id.toString()
+        );
+
+        // friendStatus
+        const isFriend = (user.friends || []).some(
+          id => id.toString() === viewer._id.toString()
+        );
+        const sentByViewer = (user.friendRequests || []).some(
+          id => id.toString() === viewer._id.toString()
+        );
+        const sentByThem = (viewer.friendRequests || []).some(
+          id => id.toString() === user._id.toString()
+        );
+
+        if (isFriend)          friendStatus = 'friends';
+        else if (sentByViewer) friendStatus = 'pending_sent';
+        else if (sentByThem)   friendStatus = 'pending_received';
+      }
+    }
+
     return res.status(200).json({
-      id: user._id,
-      username: user.username,
-      email: user.email,
-      pfp: user.pfp,
-      unreadDms: user.unreadDms || {} // Fallback to an empty object if undefined
+      id:               user._id,
+      username:         user.username,
+      email:            user.email,
+      image:            user.pfp || user.image,
+      bio:              user.bio || "",
+      rank:             user.rank || "Verified Client",
+      unreadDms:        user.unreadDms || {},
+      lastReadMessages: Object.fromEntries(user.lastReadMessages || new Map()),
+      isOnline,
+      isFollowing,
+      friendStatus,
+      followersCount:   user.followers?.length || 0,
+      following:        user.following || [],
     });
+
   } catch (error) {
-    console.error("Error fetching user profile from MongoDB:", error);
+    console.error("Profile fetch error:", error);
     return res.status(500).json({ error: "Internal Server Error", message: error.message });
   }
 });
-// Spawn a new distinct chat room document instance boundary
+
+
+// ── Send a friend request ──────────────────────────────────
+app.post('/api/users/friend-request/send', async (req, res) => {
+  const { senderEmail, targetUsername } = req.body;
+  if (!senderEmail || !targetUsername) return res.status(400).json({ error: 'Missing fields' });
+
+  try {
+    const sender = await User.findOne({ email: senderEmail.toLowerCase().trim() });
+    const target = await User.findOne({ username: new RegExp(`^${targetUsername}$`, 'i') });
+    if (!sender || !target) return res.status(404).json({ error: 'User not found' });
+    if (sender._id.equals(target._id)) return res.status(400).json({ error: 'Cannot add yourself' });
+
+    // Already friends
+    if (sender.friends.some(id => id.equals(target._id))) {
+      return res.status(400).json({ error: 'Already friends' });
+    }
+    // Request already sent
+    if (sender.sentRequests.some(id => id.equals(target._id))) {
+      return res.status(400).json({ error: 'Request already sent' });
+    }
+    // They already sent me one — auto-accept
+    if (sender.friendRequests.some(id => id.equals(target._id))) {
+      await User.updateOne({ _id: sender._id }, {
+        $pull: { friendRequests: target._id },
+        $addToSet: { friends: target._id }
+      });
+      await User.updateOne({ _id: target._id }, {
+        $pull: { sentRequests: sender._id },
+        $addToSet: { friends: sender._id }
+      });
+      return res.status(200).json({ status: 'auto_accepted' });
+    }
+
+    await User.updateOne({ _id: sender._id }, { $addToSet: { sentRequests: target._id } });
+    await User.updateOne({ _id: target._id }, { $addToSet: { friendRequests: sender._id } });
+
+    return res.status(200).json({ status: 'sent' });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Accept or decline a friend request ────────────────────
+app.post('/api/users/friend-request/respond', async (req, res) => {
+  const { userEmail, requesterEmail, action } = req.body;
+  if (!userEmail || !requesterEmail || !action) return res.status(400).json({ error: 'Missing fields' });
+
+  try {
+    const user      = await User.findOne({ email: userEmail.toLowerCase().trim() });
+    const requester = await User.findOne({ email: requesterEmail.toLowerCase().trim() });
+    if (!user || !requester) return res.status(404).json({ error: 'User not found' });
+
+    // Remove from pending regardless of action
+    await User.updateOne({ _id: user._id },      { $pull: { friendRequests: requester._id } });
+    await User.updateOne({ _id: requester._id },  { $pull: { sentRequests: user._id } });
+
+    if (action === 'accept') {
+      await User.updateOne({ _id: user._id },      { $addToSet: { friends: requester._id } });
+      await User.updateOne({ _id: requester._id },  { $addToSet: { friends: user._id } });
+    }
+
+    return res.status(200).json({ status: action === 'accept' ? 'accepted' : 'declined' });
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Get incoming pending friend requests ───────────────────
+app.get('/api/users/friend-requests/:email', async (req, res) => {
+  try {
+    const user = await User.findOne({ email: req.params.email.toLowerCase().trim() })
+      .populate('friendRequests', 'username email pfp');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    return res.status(200).json(user.friendRequests || []);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+// ── Get friends list ───────────────────────────────────────
+app.get('/api/users/friends/:email', async (req, res) => {
+  try {
+    const user = await User.findOne({ email: req.params.email.toLowerCase().trim() })
+      .populate('friends', 'username email pfp');
+    if (!user) return res.status(404).json({ error: 'User not found' });
+    return res.status(200).json(user.friends || []);
+  } catch (err) {
+    return res.status(500).json({ error: err.message });
+  }
+});
+
+
+
+    
 app.post('/api/groups/new', async (req, res) => {
   const { chatName, email, type } = req.body; 
   if (!chatName || !chatName.trim()) return res.status(400).json({ error: "Group room name key required." });
@@ -250,7 +699,7 @@ app.get('/api/group-history', async (req, res) => {
     }
 
     const messages = await Message.find({ groupId: groupId })
-      .populate("sender", "username email")
+      .populate("sender", "username email pfp ")
       .sort({ createdAt: 1 });
 
     return res.status(200).json(messages || []);
@@ -416,14 +865,16 @@ app.get('/api/history', async (req, res) => {
     const them = await User.findOne({ email: targetEmail.toLowerCase().trim() });
     if (!me || !them) return res.status(404).json({ error: "User documents mismatch bounds." });
 
-    const messages = await Message.find({
-      $or: [
-        { sender: me._id, recipient: them._id },
-        { sender: them._id, recipient: me._id }
-      ]
-    })
-    .populate("sender", "username email")
-    .sort({ createdAt: 1 });
+    // Change this line in your app.get('/api/history') endpoint:
+const messages = await Message.find({
+  $or: [
+    { sender: me._id, recipient: them._id },
+    { sender: them._id, recipient: me._id }
+  ]
+})
+// ⚡ Added 'pfp' to the selected fields here
+.populate("sender", "username email pfp") 
+.sort({ createdAt: 1 });
 
     return res.status(200).json(messages || []);
   } catch (error) {
@@ -483,7 +934,16 @@ io.on("connection", (socket) => {
   });
 
   socket.on("send_message", async (data) => {
-    const { senderEmail, type, targetEmail, groupId, content , pfp } = data;
+   const { 
+    senderEmail, 
+    content, 
+    type, 
+    targetEmail, 
+    groupId, 
+    pfp,
+    messageType, // ✨ Extracted from payload
+    fileDetails  // ✨ Extracted from payload
+  } = data;
     if (!senderEmail || !content || !type) return;
 
     try {
@@ -495,18 +955,42 @@ io.on("connection", (socket) => {
         senderName: senderUser.username,
         content: content.trim(),
         type: type,
-        pfp: pfp,
+        fileDetails,
+        messageType,
+        pfp,
         createdAt: new Date()
       };
 
-      if (type === 'dm' && targetEmail) {
-        const recipientUser = await User.findOne({ email: targetEmail.toLowerCase().trim() });
-        if (!recipientUser) return;
 
+
+
+      if (type === 'dm' && targetEmail) {
+       const recipientUser = await User.findOne({ email: targetEmail.toLowerCase().trim() });
+if (!recipientUser) return;
+
+const cleanTargetEmail = recipientUser.email.toLowerCase().trim();
+const cleanSenderEmail = senderUser.email.toLowerCase().trim();
+
+// 1. Sanitize the sender's email to make it a safe MongoDB key (replaces '.' with '_')
+const safeSenderKey = cleanSenderEmail.replace(/\./g, '_');
+
+const isTargetOnline = onlineUsers.has(cleanTargetEmail);
+
+// 2. If they are offline, increment their unread count in MongoDB immediately
+if (!isTargetOnline) {
+  await User.findOneAndUpdate(
+    { email: cleanTargetEmail },
+    // 3. Dynamically increment using the safe underscore-formatted key
+    { $inc: { [`unreadDms.${safeSenderKey}`]: 1 } }, 
+    { new: true }
+  );
+}
         const newMessage = await Message.create({
           sender: senderUser._id,
           recipient: recipientUser._id,
-          content: content.trim()
+          content: content.trim(),
+          fileDetails,
+          messageType,
         });
         messagePacket._id = newMessage._id;
 
@@ -531,7 +1015,9 @@ io.on("connection", (socket) => {
         const newMessage = await Message.create({
           sender: senderUser._id,
           groupId: groupId,
-          content: content.trim()
+          content: content.trim(),
+           fileDetails,
+          messageType
         });
 
         messagePacket._id = newMessage._id;
